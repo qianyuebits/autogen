@@ -173,6 +173,55 @@ class ChatAgent(ABC):
 - `description` 是编排层选择 agent 的重要元数据，不只是文档。
 - streaming 不应该只是 token 流；也应该能流出 tool call、memory query、handoff、thought 等内部事件。
 
+#### 1.1 AgentChat 的运行入口：run 与 run\_stream
+
+`AssistantAgent.run()` 和 `Team.run()` 是面向应用层的便利入口，本质上会把 `task` 转换成 `BaseChatMessage`，再调用底层 `on_messages()`：
+
+```text
+task: str
+  -> TextMessage(content=task, source="user")
+
+task: BaseChatMessage
+  -> 直接作为输入消息
+
+task: Sequence[BaseChatMessage]
+  -> 作为一组输入消息
+
+on_messages(...)
+  -> Response(chat_message=..., inner_messages=...)
+  -> TaskResult(messages=input + inner_messages + final_message, stop_reason=...)
+```
+
+这里有一个容易忽略的状态语义：`run()` 会更新 agent 的内部状态，尤其是 `model_context` 中的消息历史。因此，同一个 agent 连续调用 `run()` 不是无状态函数调用；如果想隔离任务，要新建 agent、调用 `reset()`，或显式管理 `model_context` / `save_state()` / `load_state()`。
+
+`run_stream()` 的流式粒度是 AgentChat 事件流，不只是模型 token 流：
+
+```text
+run_stream()
+  -> yield 输入消息
+  -> yield MemoryQueryEvent / ToolCallRequestEvent / ToolCallExecutionEvent / HandoffMessage / ...
+  -> yield final TextMessage / StructuredMessage / ToolCallSummaryMessage
+  -> yield TaskResult
+```
+
+`model_client_stream=True` 和 `run_stream()` 是两个不同层次：
+
+```text
+model_client_stream=True
+  -> 模型客户端层的 token/chunk 流
+  -> 产出 ModelClientStreamingChunkEvent
+
+run_stream()
+  -> agent 运行层的事件流
+  -> 包含工具调用、memory、handoff、最终消息和 TaskResult
+```
+
+所以做 UI 时应该优先消费 `run_stream()`：它既能展示模型 token，也能展示 agent 内部执行过程。只打开 `model_client_stream=True`，并不等于拿到了完整 agent 执行轨迹。
+
+这里的 `HandoffMessage` 不是普通文本回复，而是一条“控制权转移消息”。它的作用是告诉上层 team：当前 agent 不再继续处理，应该把后续对话交给 `target` 指定的另一个 agent。它还可以携带 `context`，把触发交接前的模型消息、工具调用和工具结果一起带给下游 agent，避免下游只看到一句“请你继续”却缺少必要上下文。
+
+`CancellationToken` 是这条运行链路里的取消信号。它可以挂到异步 future 或工具调用上，让上游取消能传到模型请求、工具执行和 runtime handler。设计自定义 agent 时，`on_messages()` / `on_messages_stream()` 不应该忽略 `cancellation_token`，否则 UI 停止、超时控制和上层 workflow 取消都会变得不可靠。
+
 ### 2. LLM agent 的组合实现：AssistantAgent
 
 代码入口：
@@ -517,6 +566,44 @@ AssistantAgent(output_content_type=AgentResponse)
 - agent 最后一层再做一次本地类型校验，并把结果包装成强类型消息。
 - structured output 应该和 tool loop、reflection、streaming、错误处理一起设计，而不是只做一个“JSON 输出”开关。
 
+### 2.2 自定义 BaseChatAgent 与模型客户端适配
+
+`AssistantAgent` 适合快速搭建 LLM agent，但 AutoGen 的 AgentChat 层允许直接继承 `BaseChatAgent`。自定义 agent 的最小边界是：
+
+```text
+BaseChatAgent
+  -> name / description
+  -> produced_message_types
+  -> on_messages(...)
+  -> on_messages_stream(...)
+  -> on_reset(...)
+```
+
+一个非 LLM agent 可以只在 `on_messages_stream()` 中产生中间 `TextMessage`，最后 yield 一个 `Response`。`on_messages()` 通常只是消费 `on_messages_stream()`，取最后的 `Response` 返回。这样可以保证同步入口和流式入口行为一致。
+
+自定义 LLM agent 时，核心不是“把某个 SDK 塞进 agent”，而是把外部模型调用适配回 AutoGen 的消息边界：
+
+```text
+BaseChatMessage
+  -> to_model_message()
+  -> ChatCompletionContext.add_message(...)
+  -> provider SDK request
+  -> provider SDK response
+  -> AssistantMessage 写回 context
+  -> TextMessage / StructuredMessage 包装成 Response
+```
+
+如果要接入一个 AutoGen 还没有官方 client 的模型，有两种路线：
+
+- 短期实验：直接写一个 `BaseChatAgent`，内部调用 provider SDK，并把输出包装成 `TextMessage`。
+- 长期复用：实现 `ChatCompletionClient`，把 provider 的请求、流式、usage、tool call、structured output 能力归一化成 `CreateResult` / `CreateResult` stream。
+
+判断该走哪条路线：
+
+- 只需要一个特定 agent 行为，且不需要 Tool/Workbench/structured output 通用能力时，用自定义 `BaseChatAgent` 更快。
+- 希望这个模型能被 `AssistantAgent`、Team、Tool loop、Context、Memory 复用时，应该实现 `ChatCompletionClient`。
+- 自定义 agent 也要维护 `ChatCompletionContext`，否则多轮状态、重置、保存恢复和上下文裁剪都会缺失。
+
 ### 3. 底层消息驱动 agent：RoutedAgent
 
 代码入口：
@@ -574,7 +661,7 @@ publish_message()
 
 - 高层 `AssistantAgent` 适合做 LLM 应用；底层 `RoutedAgent` 适合做事件驱动、多 agent runtime。
 - message handler 通过类型注解声明输入输出，减少运行时协议混乱。
-- `MessageContext` 把 sender、topic、rpc/event、cancellation、message_id 都放到统一上下文里。
+- `MessageContext` 把 sender、topic、rpc/event、cancellation、message\_id 都放到统一上下文里。
 - runtime envelope 是做 tracing、audit、pause/resume、分布式化的好边界。
 
 ### 4. 自己实现一个最小 Agent 时应该保留的骨架
@@ -723,7 +810,11 @@ class MinimalAgent:
 - 只有显式调用 `memory.add()` 才会写入长期 memory；默认 agent loop 不会自动记忆新事实。
 - 最终回复会作为 `TextMessage`、`StructuredMessage`、`ToolCallSummaryMessage` 或 `HandoffMessage` 返回给上层。
 
-从实现角度看，一个 agent 最少要解决五件事：
+<br />
+
+🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥&#x20;
+
+**从实现角度看，一个 agent 最少要解决五件事：**
 
 1. **输入怎么进上下文**：新消息不能每次传全量历史，否则状态边界会乱。
 2. **上下文怎么给模型**：通过 `context.get_messages()` 做裁剪、过滤、记忆注入后的视图。
@@ -731,9 +822,115 @@ class MinimalAgent:
 4. **循环什么时候停**：文本回复、handoff、最大工具轮数、termination condition 都是停止边界。
 5. **内部过程怎么观察**：memory query、tool request、tool execution、streaming chunk 都应该是事件。
 
+🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥
+
 ## Core Runtime 消息系统设计
 
 AutoGen Core Runtime 的消息系统可以理解为一个轻量 actor runtime：agent 不直接互相调用对象方法，而是通过 runtime 投递 typed message。runtime 负责排队、路由、订阅、上下文、响应 future、cancellation、tracing 和异常传播。
+
+### 0. 如果自己架构 Core 这样的框架
+
+你的理解基本对：Core 可以看成一个基于消息总线的 agent 编排系统。但如果更精确一点，它不是单纯的 message bus，而是：
+
+```text
+Actor Runtime
+  + Direct RPC
+  + Pub/Sub Event Bus
+  + Agent Lifecycle Container
+  + Message Handler Router
+  + Cancellation / Trace / State Boundary
+```
+
+也就是说，message bus 只是中间层。真正的框架价值在于：它把 agent 变成可寻址、可托管、可路由、可观察、可取消、可分布式化的 actor。
+
+如果从零架构这样一个 Core Runtime，可以按五层拆：
+
+```mermaid
+flowchart TD
+    A["Application AgentChat Team"] --> B["Runtime API"]
+    B --> C["Message Envelope Queue"]
+    C --> D["Router and Subscription Manager"]
+    D --> E["Agent Container"]
+    E --> F["Agent Handler"]
+
+    B --> B1["send_message direct RPC"]
+    B --> B2["publish_message pub sub event"]
+    C --> C1["SendMessageEnvelope"]
+    C --> C2["PublishMessageEnvelope"]
+    C --> C3["ResponseMessageEnvelope"]
+    D --> D1["AgentId addressing"]
+    D --> D2["TopicId subscriptions"]
+    E --> E1["lazy create agent instance"]
+    E --> E2["load and save state"]
+    F --> F1["message handler dispatch"]
+    F --> F2["MessageContext"]
+```
+
+每层解决的问题不同：
+
+1. **Runtime API 层**：给上层暴露 `send_message()` 和 `publish_message()`，让调用方不用知道目标 agent 实例在哪里、是否已经创建、是否本地运行。
+2. **Envelope Queue 层**：把一次投递包装成 envelope，统一承载 sender、recipient/topic、message_id、future、cancellation token 等运行时元数据。
+3. **Router / Subscription 层**：direct message 通过 `AgentId` 找到一个目标；publish message 通过 `TopicId` 和 subscription 找到一组目标。
+4. **Agent Container 层**：托管 agent 实例的创建、缓存、状态恢复、状态保存和关闭，避免业务代码直接管理对象生命周期。
+5. **Handler Dispatch 层**：通过消息类型找到对应 handler，把业务消息和 `MessageContext` 交给 agent 处理。
+
+这类框架最重要的架构边界是：业务消息不应该携带投递语义。投递语义放在 runtime envelope 里。
+
+```text
+业务消息：
+  UserTask(content="...")
+  ReviewRequest(doc_id="...")
+
+投递语义：
+  send to AgentId("reviewer", "default")
+  publish to TopicId("review_events", "task_123")
+  cancellation_token
+  message_id
+  response future
+```
+
+这样做的好处是，同一个业务消息既可以点对点发送，也可以广播；既可以本地投递，也可以未来跨进程、跨机器、跨语言传输。
+
+更完整的运行路径可以这样看：
+
+```text
+send_message(message, recipient=AgentId)
+  -> 构造 SendMessageEnvelope
+  -> 放入 runtime queue
+  -> queue processor 取出 envelope
+  -> 根据 AgentId 获取或创建 agent instance
+  -> 构造 MessageContext(is_rpc=True, sender=..., cancellation_token=...)
+  -> agent.on_message(message, ctx)
+  -> @message_handler 按消息类型分发
+  -> handler 返回 response
+  -> 构造 ResponseMessageEnvelope
+  -> resolve 原 send_message 的 future
+```
+
+```text
+publish_message(message, topic_id=TopicId)
+  -> 构造 PublishMessageEnvelope
+  -> 放入 runtime queue
+  -> queue processor 取出 envelope
+  -> subscription manager 根据 TopicId 找到 subscribed AgentId 列表
+  -> 为每个 AgentId 获取或创建 agent instance
+  -> 构造 MessageContext(is_rpc=False, topic_id=..., cancellation_token=...)
+  -> agent.on_message(message, ctx)
+  -> @message_handler 按消息类型分发
+  -> 不要求返回给 publisher 的单一 response
+```
+
+所以如果问“如何架构这样一个框架”，核心设计题不是“怎么写一个队列”，而是这几个问题：
+
+- **寻址模型**：agent 是按对象引用调用，还是按 `AgentId(type, key)` 寻址？
+- **投递模型**：只支持 direct call，还是同时支持 RPC 与 pub/sub？
+- **生命周期模型**：agent 是上层手动创建，还是 runtime lazy create 并托管状态？
+- **路由模型**：handler 是大 if/else，还是按消息类型声明式路由？
+- **上下文模型**：sender、topic、cancellation、message_id、trace 信息放在哪里？
+- **停止与取消模型**：取消是业务消息的一部分，还是 runtime context 的能力？
+- **分布式演进模型**：本地 runtime 的 envelope 能不能自然映射到 CloudEvents / gRPC / 跨语言协议？
+
+AutoGen Core 的答案是：用 `AgentId` 做 actor 寻址，用 `TopicId` + subscription 做广播范围，用 envelope 统一投递语义，用 `MessageContext` 传运行时上下文，用 `RoutedAgent` 把消息类型映射到 handler。这样上层 AgentChat 的 team、Swarm、termination、handoff 都可以建立在同一个底层消息运行时上。
 
 代码入口：
 
@@ -781,6 +978,188 @@ ResponseMessageEnvelope
 ```
 
 这个分层很关键：业务消息本身不需要知道自己怎么被投递；投递语义由 envelope 决定。
+
+### 1.1 消息设计类图
+
+AutoGen 里容易混淆的是两层“消息”：
+
+- AgentChat 消息：`BaseChatMessage` / `BaseAgentEvent`，用于 agent 应用层、UI、team 编排和模型上下文转换。
+- Core Runtime 消息：业务 payload 可以是任意 typed object；runtime 用 envelope、`AgentId`、`TopicId`、`MessageContext` 描述投递语义。
+
+先看 AgentChat 层：
+
+```mermaid
+classDiagram
+    class BaseMessage {
+      <<abstract>>
+      +to_text() str
+      +dump() Mapping
+      +load(data) Self
+    }
+
+    class BaseChatMessage {
+      <<abstract>>
+      +id: str
+      +source: str
+      +models_usage: RequestUsage?
+      +metadata: Dict[str,str]
+      +created_at: datetime
+      +to_model_text() str
+      +to_model_message() UserMessage
+    }
+
+    class BaseTextChatMessage {
+      <<abstract>>
+      +content: str
+      +to_text() str
+      +to_model_text() str
+      +to_model_message() UserMessage
+    }
+
+    class BaseAgentEvent {
+      <<abstract>>
+      +id: str
+      +source: str
+      +models_usage: RequestUsage?
+      +metadata: Dict[str,str]
+      +created_at: datetime
+    }
+
+    class TextMessage
+    class MultiModalMessage {
+      +content: List[str|Image]
+      +to_model_message() UserMessage
+    }
+    class StructuredMessage~T~ {
+      +content: T
+      +format_string: str?
+      +to_model_message() UserMessage
+    }
+    class StopMessage
+    class HandoffMessage {
+      +target: str
+      +context: List[LLMMessage]
+    }
+    class ToolCallSummaryMessage {
+      +tool_calls: List[FunctionCall]
+      +results: List[FunctionExecutionResult]
+    }
+
+    class ToolCallRequestEvent {
+      +content: List[FunctionCall]
+    }
+    class ToolCallExecutionEvent {
+      +content: List[FunctionExecutionResult]
+    }
+    class MemoryQueryEvent {
+      +content: List[MemoryContent]
+    }
+    class ModelClientStreamingChunkEvent {
+      +content: str
+    }
+    class UserInputRequestedEvent {
+      +request_id: str
+    }
+
+    BaseMessage <|-- BaseChatMessage
+    BaseMessage <|-- BaseAgentEvent
+    BaseChatMessage <|-- BaseTextChatMessage
+    BaseChatMessage <|-- MultiModalMessage
+    BaseChatMessage <|-- StructuredMessage
+    BaseTextChatMessage <|-- TextMessage
+    BaseTextChatMessage <|-- StopMessage
+    BaseTextChatMessage <|-- HandoffMessage
+    BaseTextChatMessage <|-- ToolCallSummaryMessage
+    BaseAgentEvent <|-- ToolCallRequestEvent
+    BaseAgentEvent <|-- ToolCallExecutionEvent
+    BaseAgentEvent <|-- MemoryQueryEvent
+    BaseAgentEvent <|-- ModelClientStreamingChunkEvent
+    BaseAgentEvent <|-- UserInputRequestedEvent
+```
+
+这个图里的边界是：
+
+- `BaseChatMessage` 是对话中的消息，agent 会消费它，并可能把它转换成 `UserMessage` 送给模型。
+- `BaseAgentEvent` 是可观察事件，主要给 UI、日志、stream 消费，不应该被当成下一轮 agent 对话输入。
+- `HandoffMessage` 虽然继承自 `BaseTextChatMessage`，但语义上是控制权转移消息，`target` 会被 Swarm 用来选择下一位 speaker。
+- `ToolCallRequestEvent` / `ToolCallExecutionEvent` 是过程事件；真正写回模型上下文的是 core model 层的 `AssistantMessage(content=FunctionCall...)` 和 `FunctionExecutionResultMessage`。
+
+再看 Core Runtime 投递层：
+
+```mermaid
+classDiagram
+    class AgentId {
+      +type: str
+      +key: str
+      +from_str(agent_id) AgentId
+    }
+
+    class TopicId {
+      +type: str
+      +source: str
+      +from_str(topic_id) TopicId
+    }
+
+    class MessageContext {
+      +sender: AgentId?
+      +topic_id: TopicId?
+      +is_rpc: bool
+      +cancellation_token: CancellationToken
+      +message_id: str
+    }
+
+    class SendMessageEnvelope {
+      +message: Any
+      +sender: AgentId?
+      +recipient: AgentId
+      +future: Future
+      +cancellation_token: CancellationToken
+      +message_id: str
+    }
+
+    class PublishMessageEnvelope {
+      +message: Any
+      +sender: AgentId?
+      +topic_id: TopicId
+      +cancellation_token: CancellationToken
+      +message_id: str
+    }
+
+    class ResponseMessageEnvelope {
+      +message: Any
+      +future: Future
+      +sender: AgentId
+      +recipient: AgentId?
+    }
+
+    class SubscriptionManager {
+      +get_subscribed_recipients(topic_id) List~AgentId~
+    }
+
+    class RoutedAgent {
+      +on_message(message, ctx)
+      +on_message_impl(message, ctx)
+    }
+
+    SendMessageEnvelope --> AgentId : recipient
+    SendMessageEnvelope --> AgentId : sender
+    PublishMessageEnvelope --> TopicId : topic_id
+    PublishMessageEnvelope --> AgentId : sender
+    ResponseMessageEnvelope --> AgentId : sender
+    ResponseMessageEnvelope --> AgentId : recipient
+    MessageContext --> AgentId : sender
+    MessageContext --> TopicId : topic_id
+    SubscriptionManager --> TopicId : lookup
+    SubscriptionManager --> AgentId : returns
+    RoutedAgent --> MessageContext : handler ctx
+```
+
+这张图表达的不是继承，而是投递关系：
+
+- `SendMessageEnvelope` 表示 direct/RPC：目标是一个明确的 `AgentId`，通过 `future` 把 response 还给 caller。
+- `PublishMessageEnvelope` 表示 pub-sub：目标是一个 `TopicId`，runtime 通过 subscription 找到多个 `AgentId`。
+- `ResponseMessageEnvelope` 是 direct send 的响应路径，负责 resolve 原来的 `future`。
+- `MessageContext` 是 handler 看到的运行时上下文，它不属于业务 payload，而是告诉 handler 这条消息从哪里来、是不是 RPC、是否可取消。
 
 ### 2. 两种投递语义：send 与 publish
 
@@ -1054,7 +1433,7 @@ AutoGen 底层不是把 agent 当成一个巨大的 `run()` 函数，而是把 a
 
 - 将 agent 设计成消息处理器集合，而不是一条硬编码调用链。
 - 区分 RPC 和 event：RPC 期待响应，event 更适合广播和异步协作。
-- 用 runtime envelope 承载 sender、recipient、topic、message_id、cancellation、metadata。
+- 用 runtime envelope 承载 sender、recipient、topic、message\_id、cancellation、metadata。
 - Runtime 统一负责 queue、subscription、agent instance、state、tracing，而不是让每个 agent 自己处理。
 
 学习目标：
@@ -1195,12 +1574,16 @@ HeadAndTailChatCompletionContext(head_size=N, tail_size=M)
   -> 适合开头有任务设定、结尾有最新状态的长任务
 ```
 
+🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥
+
 它们都会额外处理 tool-call 边界。例如：
 
 - 如果裁剪后第一条是 `FunctionExecutionResultMessage`，会把它移除，避免只有工具结果却没有对应工具调用。
 - `HeadAndTailChatCompletionContext` 如果 head 最后一条是 function call，也会移除，避免保留了调用请求但丢掉后续结果。
 
 这一点很重要：上下文裁剪不能只按数组切片做，否则容易破坏模型消息协议。
+
+🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥
 
 使用示例：
 
@@ -1256,7 +1639,7 @@ ChatCompletionContext 是 recall 策略对象
 - 理解 `HeadAndTailChatCompletionContext` 为什么保留开头和结尾并插入 `Skipped N messages.`。
 - 能自己实现一个压缩型或检索型 `ChatCompletionContext`。
 
-### 5. Team 编排的核心是 select_speaker
+### 5. Team 编排的核心是 select\_speaker
 
 代码入口：
 
@@ -1379,6 +1762,80 @@ Only return the role.
 - `SelectorGroupChat`：用 selector function 或模型选择下一位。
 - `Swarm`：根据 `HandoffMessage.target` 转移控制权。
 
+#### Swarm 的流转图
+
+Swarm 可以理解成一种“由当前 speaker 主动交棒”的 group chat。它不靠 manager 每轮用模型选择下一位，也不固定轮流；manager 只看消息线程里最近的 `HandoffMessage`。
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Team as Swarm.run_stream()
+    participant Manager as SwarmGroupChatManager
+    participant Alice as Alice Container
+    participant Bob as Bob Container
+
+    User->>Team: task="What is Bob's birthday?"
+    Team->>Manager: GroupChatStart(messages=[TextMessage])
+    Manager->>Manager: validate_group_state()
+    Manager->>Manager: update_message_thread(start messages)
+    Manager->>Manager: select_speaker(thread)
+    Note over Manager: 空 thread 或无 handoff 时<br/>使用 _current_speaker<br/>初始为 participants[0]
+    Manager->>Alice: GroupChatRequestPublish
+
+    Alice->>Alice: agent.on_messages_stream(buffer)
+    Alice-->>Manager: GroupChatAgentResponse(Response)
+    Manager->>Manager: delta = inner_messages + chat_message
+    Manager->>Manager: update_message_thread(delta)
+
+    alt Alice 返回 TextMessage
+        Manager->>Manager: 没有 HandoffMessage
+        Manager->>Manager: select_speaker() 保持 Alice
+        Manager->>Alice: GroupChatRequestPublish
+    else Alice 返回 HandoffMessage(target="Bob")
+        Manager->>Manager: select_speaker() 倒序找到最新 HandoffMessage
+        Manager->>Manager: _current_speaker = "Bob"
+        Manager->>Bob: GroupChatRequestPublish
+    end
+
+    Bob->>Bob: agent.on_messages_stream(buffer)
+    Bob-->>Manager: GroupChatAgentResponse(Response)
+    Manager->>Manager: 检查 termination / max_turns
+    Manager-->>Team: 输出消息或 GroupChatTermination
+```
+
+核心状态流可以画得更紧凑：
+
+```mermaid
+flowchart TD
+    A[GroupChatStart] --> B[validate_group_state]
+    B --> C[把 start messages 写入 _message_thread]
+    C --> D[select_speaker]
+
+    D --> E{thread 里最近的<br/>HandoffMessage?}
+    E -- 没有 --> F[使用 _current_speaker]
+    E -- 有 --> G[_current_speaker = HandoffMessage.target]
+
+    F --> H[向 speaker topic 发布<br/>GroupChatRequestPublish]
+    G --> H
+
+    H --> I[ChatAgentContainer 调用<br/>agent.on_messages_stream]
+    I --> J[发布 GroupChatAgentResponse]
+    J --> K[Manager 收集 delta<br/>inner_messages + chat_message]
+    K --> L[追加到 _message_thread]
+    L --> M{termination condition<br/>或 max_turns 命中?}
+    M -- 是 --> N[GroupChatTermination]
+    M -- 否 --> D
+```
+
+这套流转里有几个关键点：
+
+- 初始 speaker 是 `participants[0]`。如果一开始没有 handoff，Swarm 会继续让当前 speaker 发言。
+- `HandoffMessage.target` 必须是合法 participant name；`validate_group_state()` 会检查启动消息或历史线程里的 handoff target。
+- participant 并不是直接被 manager 调 Python 方法；manager 发布 `GroupChatRequestPublish` 到该 participant 的 topic，`ChatAgentContainer` 再调用真实 agent。
+- agent 的返回会被包装成 `GroupChatAgentResponse` 回到 manager；manager 把 `inner_messages + chat_message` 作为 delta 追加到 `_message_thread`。
+- Swarm 的选择逻辑只看最新 handoff。没有 handoff 就不换人，有 handoff 就确定换到 `target`。
+- 如果配了 `HandoffTermination(target="user")`，handoff 到 user 可以作为 human-in-the-loop 的暂停点；用户后续可以用新的 `HandoffMessage(source="user", target="Alice", ...)` 恢复流程。
+
 可以迁移的模式：
 
 - 多 agent 编排的关键不是 agent 列表，而是控制权如何转移。
@@ -1393,7 +1850,7 @@ Only return the role.
 - 看懂 `BaseGroupChatManager.handle_start()` 和 `handle_agent_response()`。
 - 看懂 `_apply_termination_condition()` 和 `_transition_to_next_speakers()`。
 - 比较 RoundRobin、Selector、Swarm 三种 speaker selection 的差异。
-- 看懂 `SelectorGroupChatManager.select_speaker()` 的 selector_func、candidate_func、model selector 三段优先级。
+- 看懂 `SelectorGroupChatManager.select_speaker()` 的 selector\_func、candidate\_func、model selector 三段优先级。
 - 看懂 `_mentioned_agents()` 为什么要做名字匹配、校验和 retry。
 - 能设计一个自己的 `select_speaker()` 策略。
 
@@ -1408,11 +1865,95 @@ Only return the role.
 
 AutoGen 把停止条件设计成 stateful callable。每次收到增量消息后，termination condition 判断是否返回 `StopMessage`。停止条件可以通过 `&` 和 `|` 组合。
 
+`TerminationCondition.__call__()` 的输入不是完整历史，而是本次新增的 delta messages：
+
+```text
+handle_start(GroupChatStart)
+  -> update_message_thread(start messages)
+  -> termination_condition(start messages)
+
+handle_agent_response(GroupChatAgentResponse)
+  -> delta = response.inner_messages + response.chat_message
+  -> update_message_thread(delta)
+  -> termination_condition(delta)
+```
+
+所以 termination condition 如果需要跨轮累计，就必须自己保存状态：
+
+- `MaxMessageTermination` 内部维护 `_message_count`。
+- `TokenUsageTermination` 内部累计 prompt / completion / total tokens。
+- `TextMentionTermination` 命中后设置 `_terminated=True`。
+- `AndTerminationCondition` 会保存已经命中的 stop messages，等所有子条件都命中后再停。
+
+触发后的执行路径是：
+
+```mermaid
+flowchart TD
+    A[Manager 收到 delta] --> B[termination_condition(delta)]
+    B --> C{返回 StopMessage?}
+    C -- 否 --> D[继续 _transition_to_next_speakers]
+    C -- 是 --> E[reset termination condition]
+    E --> F[_current_turn = 0]
+    F --> G[_signal_termination(stop_message)]
+    G --> H[发布 GroupChatTermination 到 output topic]
+    H --> I[写入 output_message_queue]
+    I --> J[本次 team.run_stream 结束]
+```
+
+也就是说，termination 一旦命中，就不会再走下一轮：
+
+```text
+_transition_to_next_speakers()
+  -> select_speaker()
+  -> GroupChatRequestPublish
+```
+
+输出层面，`run_stream()` 会收到 `GroupChatTermination`，其中包含 termination condition 返回的 `StopMessage`。
+
 示意：
 
 ```python
 termination = MaxMessageTermination(10) | TextMentionTermination("TERMINATE")
 ```
+
+常见例子：
+
+```python
+from autogen_agentchat.conditions import (
+    ExternalTermination,
+    FunctionCallTermination,
+    HandoffTermination,
+    MaxMessageTermination,
+    TextMentionTermination,
+    TimeoutTermination,
+    TokenUsageTermination,
+)
+
+# 1. 最多 10 条 chat message。默认不统计 ToolCallRequestEvent 这类 agent event。
+termination = MaxMessageTermination(10)
+
+# 2. 任意消息文本里出现 TERMINATE 就停。
+termination = TextMentionTermination("TERMINATE")
+
+# 3. Swarm handoff 到 user 时停，常用于 human-in-the-loop 暂停点。
+termination = HandoffTermination(target="user")
+
+# 4. token budget 达到上限时停。
+termination = TokenUsageTermination(max_total_token=8000)
+
+# 5. 某个工具被执行后停，例如把 submit_final_answer 当成完成出口。
+termination = FunctionCallTermination("submit_final_answer")
+
+# 6. 外部按钮或超时停。
+external = ExternalTermination()
+termination = external | TimeoutTermination(60)
+external.set()
+
+# 7. 组合：最多 10 条，或模型说 TERMINATE。
+termination = MaxMessageTermination(10) | TextMentionTermination("TERMINATE")
+```
+
+`max_turns` 要单独记：它不是 `TerminationCondition` 子类，而是 `BaseGroupChatManager` 里的另一道硬限制。每次 agent/team response 后，manager 可以递增 `_current_turn`；如果 `_current_turn >= max_turns`，manager 也会构造 `StopMessage` 并发出 `GroupChatTermination`。
 
 可以迁移的模式：
 
@@ -1420,6 +1961,8 @@ termination = MaxMessageTermination(10) | TextMentionTermination("TERMINATE")
 - 将最大轮数、文本命中、token budget、handoff、人类介入等停止条件统一成对象。
 - 停止条件应当可 reset，因为 team 或 agent 可能被复用。
 - AND/OR 组合能让应用层表达复杂控制条件，而不改 runtime。
+- termination condition 检查 delta，长期计数或预算必须放在 condition 自己的内部状态里。
+- 命中 termination 后要走统一终止事件，而不是让各个 agent 自己决定是否停止整个 team。
 
 学习目标：
 
@@ -1439,6 +1982,41 @@ termination = MaxMessageTermination(10) | TextMentionTermination("TERMINATE")
 核心原理：
 
 AutoGen 将 agent 间交接建模为 `HandoffMessage`，而不是只靠自然语言说“请某某继续”。AssistantAgent 检测到 handoff tool call 后，会生成带 target 和 context 的 handoff message；Swarm 再依据这个 target 选择下一位 speaker。
+
+可以把它理解成多 agent 系统里的“下一棒交接单”：
+
+```text
+当前 agent
+  -> 模型决定调用 handoff tool，例如 transfer_to_reviewer()
+  -> AssistantAgent 执行这个特殊 tool
+  -> 生成 HandoffMessage(source=current, target="reviewer", content=..., context=...)
+  -> 当前 agent 本轮结束，不再继续普通 tool reflection
+  -> Swarm 读取最近的 HandoffMessage.target
+  -> 下一轮让 reviewer 发言
+```
+
+`HandoffMessage` 解决的是控制权归属问题，不是内容生成问题。普通 `TextMessage` 只能表达“我建议 reviewer 看一下”；`HandoffMessage` 则能让 team manager 确定地改变下一位 speaker。
+
+它的关键字段是：
+
+- `source`：谁发起交接。
+- `target`：交给谁，必须是 team 里合法的 participant name。
+- `content`：交接说明，通常来自 handoff tool 的返回消息。
+- `context`：传给目标 agent 的模型上下文，通常包含触发 handoff 的 tool call 和 tool result。
+
+为什么要带 `context`：handoff 经常发生在工具调用之后，比如 planner 查完资料后转给 reviewer。如果只转一段自然语言，reviewer 可能不知道前面调用了什么工具、拿到了什么结果。`context` 把这些 LLMMessage 一起传过去，让目标 agent 能接着原来的推理现场工作。
+
+和 `SelectorGroupChat` 的区别：
+
+```text
+SelectorGroupChat
+  -> manager 根据规则或模型选择下一位 speaker
+  -> 控制权主要在 manager
+
+Swarm + HandoffMessage
+  -> 当前 speaker 主动声明 target
+  -> 控制权由 agent 通过结构化消息转移
+```
 
 可以迁移的模式：
 
@@ -2208,9 +2786,12 @@ publish_message:
 - [ ] 运行或阅读 `python/samples/agentchat_chainlit`。
 - [x] 理解 `AssistantAgent.run()` 返回什么。
 - [x] 理解 `AssistantAgent.run_stream()` 会 yield 哪些内容。
+- [x] 理解 `run()` 会更新 agent 内部状态，不是无状态函数调用。
+- [x] 区分 `run_stream()` 的 agent 事件流和 `model_client_stream=True` 的模型 token 流。
 - [x] 区分 `TextMessage`、`ToolCallRequestEvent`、`ToolCallExecutionEvent` 和 `ToolCallSummaryMessage`。
-- [ ] 对比 `reflect_on_tool_use=True` 和 `reflect_on_tool_use=False` 的行为差异。
+- [x] 对比 `reflect_on_tool_use=True` 和 `reflect_on_tool_use=False` 的行为差异。
 - [x] 理解 `max_tool_iterations` 如何影响多步工具调用。
+- [ ] 做一个开启 `model_client_stream=True` 的 demo，观察 `ModelClientStreamingChunkEvent`。
 
 ### 2. LLM 客户端与工具调用
 
@@ -2224,6 +2805,10 @@ publish_message:
 - [x] 写一个不带工具的最小 `AssistantAgent`。
 - [x] 写一个把普通 Python 函数作为工具的 `AssistantAgent`。
 - [x] 写一个启用 `reflect_on_tool_use=True` 的 `AssistantAgent`。
+- [ ] 阅读 `python/packages/autogen-agentchat/src/autogen_agentchat/agents/_base_chat_agent.py` 或对应 `BaseChatAgent` 实现。
+- [ ] 写一个继承 `BaseChatAgent` 的非 LLM 自定义 agent。
+- [ ] 写一个直接适配第三方 SDK 的自定义 LLM agent。
+- [x] 对比“自定义 `BaseChatAgent`”和“实现 `ChatCompletionClient`”两条接入新模型的路线。
 
 ### 3. 上下文与记忆
 
@@ -2231,9 +2816,9 @@ publish_message:
 - [ ] 阅读 `python/packages/autogen-core/src/autogen_core/memory/_base_memory.py`。
 - [ ] 浏览 `python/packages/autogen-ext/src/autogen_ext/memory`。
 - [ ] 阅读 `python/packages/autogen-ext/src/autogen_ext/memory/chromadb`，理解 ChromaDB 如何作为向量 memory 后端。
-- [ ] 理解 `ChatCompletionContext` 是对话历史，不等同于长期记忆。
+- [x] 理解 `ChatCompletionContext` 是对话历史，不等同于长期记忆。
 - [x] 理解 `Memory.update_context()` 如何把外部知识注入当前模型上下文。
-- [ ] 对比 `UnboundedChatCompletionContext`、`BufferedChatCompletionContext`、`TokenLimitedChatCompletionContext` 和 `HeadAndTailChatCompletionContext`。
+- [x] 对比 `UnboundedChatCompletionContext`、`BufferedChatCompletionContext`、`TokenLimitedChatCompletionContext` 和 `HeadAndTailChatCompletionContext`。
 - [x] 做一个使用 `BufferedChatCompletionContext` 的小 demo。
 - [x] 做一个使用 `ListMemory` 的小 demo。
 
@@ -2256,6 +2841,7 @@ publish_message:
 - [ ] 阅读 `python/packages/autogen-core/src/autogen_core/_subscription.py`，理解 topic 如何映射到 agent。
 - [ ] 阅读 `python/packages/autogen-core/src/autogen_core/_routed_agent.py`，理解 `@message_handler` 如何按消息类型路由。
 - [ ] 阅读 `python/packages/autogen-core/src/autogen_core/_single_threaded_agent_runtime.py`，理解 queue、envelope、start/stop、投递循环。
+- [ ] 阅读 `python/packages/autogen-core/src/autogen_core/_cancellation_token.py`，理解取消信号如何传递到 future 和异步调用。
 - [ ] 运行或阅读 `python/lab_core/core_basic.py`，理解 `AgentId`、`RoutedAgent`、`@message_handler`、`send_message`。
 - [ ] 运行或阅读 `python/lab_core/core_subscription.py`，理解 `TopicId`、`TypeSubscription`、`publish_message`。
 - [ ] 运行或阅读 `python/lab_core/core_subscription_default.py`，理解默认 topic 和 `@default_subscription`。
@@ -2267,8 +2853,8 @@ publish_message:
 - [ ] 阅读 `protos/agent_worker.proto`。
 - [ ] 阅读 `protos/cloudevent.proto`。
 - [x] 理解 AutoGen 如何把 agent 映射到事件驱动的 actor model。
-- [ ] 能手画 `send_message` 路径：调用方 -> `AgentId` -> agent instance -> `@message_handler` -> 返回结果。
-- [ ] 能手画 `publish_message` 路径：调用方 -> `TopicId` -> subscriptions -> `AgentId` -> agent instance -> `@message_handler`。
+- [x] 能手画 `send_message` 路径：调用方 -> `AgentId` -> agent instance -> `@message_handler` -> 返回结果。
+- [x] 能手画 `publish_message` 路径：调用方 -> `TopicId` -> subscriptions -> `AgentId` -> agent instance -> `@message_handler`。
 - [ ] 理解 local runtime、distributed runtime 和跨语言协议定义之间的关系。
 
 ### 建议练习项目
@@ -2279,6 +2865,7 @@ publish_message:
 - [x] 增加一个 reviewer agent。
 - [ ] 把研究助手和 reviewer 组合成一个 team。
 - [ ] 加入 handoff，让研究助手可以把 review 工作转交给 reviewer。
+- [ ] 给 demo 加入 cancellation/timeout 入口，验证取消能传到模型或工具调用。
 - [ ] 在项目中记录每个 AutoGen 组件各自负责什么。
 
 ### 推荐学习顺序
@@ -2289,3 +2876,16 @@ publish_message:
 - [x] 增加 context 和 memory demo。
 - [x] 做一个双 Agent team。
 - [ ] 按 `core_basic.py`、`core_subscription.py`、`core_workbench.py`、`core_multi_*` 的顺序研究 Core runtime。
+
+### 当前待学习清单
+
+按现有正文覆盖情况看，已经完成的是 AgentChat 主链路、工具调用、`HandoffMessage`/Swarm、上下文策略、memory 注入、termination 机制，以及 Core Runtime 的 actor model、`send_message` 和 `publish_message` 两条主路径。
+
+剩余待学习主要分四类：
+
+- 样例应用：`python/samples/agentchat_fastapi`、`agentchat_streamlit`、`agentchat_chainlit`。
+- 模型与工具底层接口：`_model_client.py`、`_types.py`、`tools/_base.py`、`tools/_workbench.py`。
+- 自定义扩展实践：阅读 `BaseChatAgent` 实现，写一个非 LLM 自定义 agent，写一个直接适配第三方 SDK 的自定义 LLM agent。
+- Core Runtime 深入：系统阅读 `_agent_runtime.py`、`_subscription.py`、`_routed_agent.py`、`_cancellation_token.py`，跑通 `python/lab_core/core_*` 样例，并补上 proto、distributed runtime 与跨语言协议的关系。
+
+练习项目还剩：给研究助手加入上下文管理和长期 memory，把 researcher/reviewer 组合成 team，加入 handoff，增加 cancellation/timeout 入口，并整理每个 AutoGen 组件的职责边界。
